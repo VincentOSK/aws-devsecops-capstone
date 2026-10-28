@@ -1,0 +1,55 @@
+name: DevSecOps Runtime Validation Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate-infrastructure:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stage 1 - Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Stage 1b - Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ap-southeast-1 
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_ACCESS_KEY }}
+
+      - name: Stage 1c - Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.0
+          terraform_wrapper: false 
+
+      - name: Stage 3 - Setup Terraform & Provision Sandbox
+        working-directory: ./terraform
+        run: |
+          terraform init
+          terraform validate
+          terraform apply -auto-approve
+          terraform show -json > ../deployed_state.json
+
+      - name: Stage 4 - Verify State JSON Export (Smoke Test)
+        run: |
+          python3 -c "
+          import json
+          with open('deployed_state.json') as f:
+              state = json.load(f)
+          resources = state.get('values', {}).get('root_module', {}).get('resources', [])
+          for r in resources:
+              print('Discovered Deployed Resource:', r['type'], r['values'].get('bucket', r['name']))
+          "
+
+      - name: Stage 5 - Unconditional Teardown
+        if: always()
+        working-directory: ./terraform
+        run: |
+          terraform destroy -auto-approve

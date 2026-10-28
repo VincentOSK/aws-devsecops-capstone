@@ -1,0 +1,7 @@
+# Ignore Terraform local binaries and state files
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform.lock.hcl
+deployed_state.json
