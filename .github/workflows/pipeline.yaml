@@ -86,6 +86,11 @@ jobs:
           aws s3api head-bucket --bucket "$bucket"
 
           echo "Smoke test passed: the deployed bucket is accessible."
+      
+      - name: Deliberate failure to test cleanup
+        run: |
+          echo "Intentionally failing to verify teardown still runs."
+          exit 1
 
       - name: Teardown sandbox
         if: always()
