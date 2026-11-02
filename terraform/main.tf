@@ -1,4 +1,5 @@
 terraform {
+  required_version = ">= 1.11.0"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -8,6 +9,15 @@ terraform {
       source  = "hashicorp/random"
       version = "~> 3.0"
     }
+  }
+
+  # Remote State Backend: Survives GitHub Runner crashes
+  backend "s3" {
+    bucket       = "vincent-cp2-terraform-state-bucket"
+    key          = "sandbox/terraform.tfstate"
+    region       = "ap-southeast-2"
+    encrypt      = true
+    use_lockfile = true # Native S3 state locking (requires Terraform 1.11+)
   }
 }
 
