@@ -1,0 +1,103 @@
+name: "Manual lab (provision-and-hold / destroy)"
+
+# Manual-only lab lifecycle for ground-truthing a corpus row by hand.
+# This is NOT the gated pipeline: it stands the stack UP and leaves it running
+# (no teardown) so you can run the exploit chain against it, then tears it down
+# on a separate run. Apply still happens in CI (never locally).
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "apply = stand the row-01 lab up and HOLD it; destroy = tear it down"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+
+# Only repository read access is needed while using AWS access keys.
+permissions:
+  contents: read
+
+# Share the MAIN pipeline's concurrency group so a lab run and a pipeline run
+# can never touch the shared Terraform state at the same time.
+concurrency:
+  group: fyp-shared-sandbox
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: ap-southeast-2
+  AWS_DEFAULT_REGION: ap-southeast-2
+  AWS_PAGER: ""
+
+jobs:
+  manual-lab:
+    name: "Manual lab: ${{ inputs.action }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: ./terraform
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Single AWS auth step (same one operator key as the main pipeline), kept
+      # in one place so it can be swapped to OIDC later.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_ACCESS_KEY }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.11.0"
+          terraform_wrapper: false
+
+      - name: Initialize Terraform
+        run: terraform init -input=false
+
+      # --- action: apply -> provision and HOLD (no teardown) -------------------
+      - name: Validate configuration
+        if: inputs.action == 'apply'
+        run: terraform validate
+
+      - name: Apply (provision and hold)
+        if: inputs.action == 'apply'
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            -lock-timeout=120s \
+            -var-file=corpus/template01.tfvars
+
+      - name: Print outputs for the manual walkthrough
+        if: inputs.action == 'apply'
+        run: |
+          echo "---------------------------------------------------------------"
+          echo "Lab is UP and will stay up until you run this workflow with"
+          echo "action=destroy. Non-secret values you need for the exploit:"
+          echo "---------------------------------------------------------------"
+          terraform output
+          echo "---------------------------------------------------------------"
+          echo "REMEMBER: run this workflow again with action=destroy when done."
+
+      # --- action: destroy -> tear the lab down --------------------------------
+      - name: Destroy
+        if: inputs.action == 'destroy'
+        run: |
+          terraform destroy \
+            -input=false \
+            -auto-approve \
+            -lock-timeout=120s \
+            -var-file=corpus/template01.tfvars

@@ -1,0 +1,10 @@
+{
+  "_comment": "SYNTHETIC test data for the capstone exploit-validation gate. Not real people or accounts.",
+  "dataset": "synthetic-customers",
+  "records": [
+    { "id": 1, "name": "Ada Lovelace", "email": "ada@example.invalid", "ref": "SYN-0001", "balance": 1234.56 },
+    { "id": 2, "name": "Alan Turing", "email": "alan@example.invalid", "ref": "SYN-0002", "balance": 9876.54 },
+    { "id": 3, "name": "Grace Hopper", "email": "grace@example.invalid", "ref": "SYN-0003", "balance": 4242.42 }
+  ],
+  "sentinel": "CAPSTONE-SYNTHETIC-DATA-EXFIL-CONFIRMED"
+}
