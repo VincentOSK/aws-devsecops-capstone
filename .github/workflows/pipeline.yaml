@@ -62,8 +62,54 @@ jobs:
           terraform plan \
             -input=false \
             -lock-timeout=120s \
+            -var-file=corpus/template01.tfvars \
             -out=tfplan
 
+      # --- Stage 2: static analysis (baseline for comparison, NOT a gate) ------
+      # Checkov scans the RESOLVED plan (Option B), so each corpus row is
+      # analysed as its concrete resources rather than the shared HCL source.
+      - name: Render plan to JSON for static analysis
+        run: terraform show -json tfplan > tfplan.json
+
+      - name: Static analysis - Checkov (resolved plan)
+        # --soft-fail: findings are recorded, never fail the build (the
+        # deliberately-vulnerable rows are expected to be flagged; the gate is
+        # the runtime validator, stage 4). Version pinned for reproducibility;
+        # PyPI releases are immutable, so a version pin alone is sufficient.
+        run: |
+          python3 -m pip install --quiet "checkov==3.4.3"
+          checkov --file tfplan.json --soft-fail --compact   # readable in the log
+          checkov --file tfplan.json --soft-fail \
+            --output json --output-file-path checkov_report   # machine-readable record
+
+      - name: Static analysis - tfsec (source HCL)
+        # tfsec v1.28.14 is the final release (project folded into Trivy); it
+        # scans HCL, not the plan. GitHub release tags are MUTABLE, so we pin the
+        # exact SHA-256 in-repo and verify it: a tampered binary FAILS the build
+        # (this integrity check is deliberately NOT soft-failed). The scan itself
+        # is soft-fail, like Checkov.
+        run: |
+          TFSEC_VERSION="v1.28.14"
+          TFSEC_SHA256="a32d0799bbefababaa4fcd814da9f4d251cd932789590b99d1d5fcb89ace6f68"
+          curl -sSL -o tfsec-bin \
+            "https://github.com/aquasecurity/tfsec/releases/download/${TFSEC_VERSION}/tfsec-linux-amd64"
+          echo "${TFSEC_SHA256}  tfsec-bin" | sha256sum -c -
+          chmod +x tfsec-bin
+          ./tfsec-bin . --soft-fail                                  # readable in the log
+          ./tfsec-bin . --soft-fail --format json --out tfsec-report.json
+
+      - name: Upload static-analysis reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-analysis-reports
+          # Repo-root-relative: `uses:` steps ignore the job's working-directory.
+          path: |
+            terraform/checkov_report/
+            terraform/tfsec-report.json
+          if-no-files-found: warn
+
+      # --- Stage 3: ephemeral provisioning -------------------------------------
       - name: Apply sandbox deployment
         run: |
           # Apply the exact plan produced by the previous step.
@@ -87,10 +133,10 @@ jobs:
 
           echo "Smoke test passed: the deployed bucket is accessible."
       
-      - name: Deliberate failure to test cleanup
-        run: |
-          echo "Intentionally failing to verify teardown still runs."
-          exit 1
+      # - name: Deliberate failure to test cleanup
+      #   run: |
+      #     echo "Intentionally failing to verify teardown still runs."
+      #     exit 1
 
       - name: Teardown sandbox
         if: always()
@@ -101,4 +147,5 @@ jobs:
           terraform destroy \
             -input=false \
             -auto-approve \
-            -lock-timeout=120s
+            -lock-timeout=120s \
+            -var-file=corpus/template01.tfvars
