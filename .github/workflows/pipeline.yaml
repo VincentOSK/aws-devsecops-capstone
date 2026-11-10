@@ -25,6 +25,11 @@ jobs:
   validate-infrastructure:
     name: Provision, verify, and destroy sandbox
     runs-on: ubuntu-latest
+    # Outer backstop: a true hang can never run for GitHub's 6h default and leave
+    # the sandbox EC2 instance billing. A realistic full run is ~12 min; 40 gives
+    # headroom AND exceeds the combined step timeouts on the path to teardown, so
+    # the job backstop never pre-empts the always() teardown.
+    timeout-minutes: 40
 
     defaults:
       run:
@@ -111,6 +116,10 @@ jobs:
 
       # --- Stage 3: ephemeral provisioning -------------------------------------
       - name: Apply sandbox deployment
+        # If apply hangs on a resource, fail THIS step fast so control passes to
+        # the always() teardown via normal flow, rather than waiting for the job
+        # backstop to cancel everything.
+        timeout-minutes: 10
         run: |
           # Apply the exact plan produced by the previous step.
           terraform apply \
@@ -133,6 +142,123 @@ jobs:
 
           echo "Smoke test passed: the deployed bucket is accessible."
       
+      # --- Stage 4: runtime exploit validation (the GATE) ---------------------
+      # The validator runs ON the foothold instance (execution model A) so it
+      # uses the low-privilege instance role from IMDS - exactly what an attacker
+      # on the box would have. We ship validate.py to the instance with SSM Run
+      # Command, run it, and map its exit code to the verdict:
+      #   0 = SECURE     -> gate passes
+      #   2 = VULNERABLE -> gate FAILS the build (a real exploit chain exists)
+      #   other          -> ERROR / harness failure -> fails (NEVER read as SECURE)
+      - name: Runtime exploit validation (SSM on foothold instance)
+        id: validate
+        # The internal waits already bound this (~3 min SSM poll + ~5 min command
+        # poll + IAM retries); 12 is a hard ceiling so even a stuck SSM poll hands
+        # off to teardown fast.
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+
+          instance_id="$(terraform output -raw ec2_instance_id)"
+          bucket="$(terraform output -raw test_bucket_name)"
+          role_arn="$(terraform output -raw database_admin_role_arn)"
+          region="$(terraform output -raw region)"
+          echo "Target instance: ${instance_id}"
+
+          # 1) Wait until the instance is a registered, Online SSM managed node.
+          #    A freshly-applied instance needs a short while for the agent to
+          #    check in; poll ~3 min, then treat a no-show as a harness failure.
+          echo "Waiting for the instance to come Online in SSM..."
+          online=""
+          for _ in $(seq 1 36); do
+            ping="$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=${instance_id}" \
+              --query 'InstanceInformationList[0].PingStatus' \
+              --output text 2>/dev/null || true)"
+            if [[ "${ping}" == "Online" ]]; then online="yes"; break; fi
+            sleep 5
+          done
+          if [[ -z "${online}" ]]; then
+            echo "::error::Instance never registered as an Online SSM node (harness failure)."
+            exit 1
+          fi
+
+          # 2) Build the SSM parameters with jq (@sh shell-quotes every value, so
+          #    no heredoc/quoting traps). validate.py is shipped base64-encoded
+          #    inside the command, keeping the gate self-contained: no repo clone
+          #    and no extra bucket that could itself touch S3. boto3 is not
+          #    preinstalled on AL2023, so install it (the CLI's bundled Python
+          #    cannot be imported). set -euo pipefail is the first command so a
+          #    failed install aborts -> harness ERROR, never a false SECURE.
+          b64="$(base64 -w0 ../validator/validate.py)"
+          params="$(jq -n \
+            --arg b64 "$b64" \
+            --arg bucket "$bucket" \
+            --arg role "$role_arn" \
+            --arg region "$region" \
+            '{commands: [
+               "set -euo pipefail",
+               "sudo dnf install -y python3-pip >/dev/null 2>&1 || true",
+               "python3 -m pip install --quiet --disable-pip-version-check boto3",
+               "echo \($b64|@sh) | base64 -d > /tmp/validate.py",
+               "python3 /tmp/validate.py --bucket \($bucket|@sh) --role-arn \($role|@sh) --key customers.json --region \($region|@sh)"
+             ]}')"
+
+          # 3) Send the command.
+          command_id="$(aws ssm send-command \
+            --instance-ids "${instance_id}" \
+            --document-name AWS-RunShellScript \
+            --comment "capstone runtime validator" \
+            --parameters "${params}" \
+            --query 'Command.CommandId' --output text)"
+          echo "SSM command: ${command_id}"
+
+          # 4) Wait for the invocation to reach a terminal state (~5 min budget).
+          status=""
+          for _ in $(seq 1 60); do
+            status="$(aws ssm get-command-invocation \
+              --command-id "${command_id}" --instance-id "${instance_id}" \
+              --query 'Status' --output text 2>/dev/null || echo Pending)"
+            case "${status}" in
+              Success|Failed|TimedOut|Cancelled|Undeliverable|Terminated) break ;;
+            esac
+            sleep 5
+          done
+
+          # 5) Pull the validator's exit code and its JSON report. Save the
+          #    report to a file so the next step can upload it as build evidence;
+          #    written BEFORE the verdict check so it survives a VULNERABLE exit.
+          inv="$(aws ssm get-command-invocation \
+            --command-id "${command_id}" --instance-id "${instance_id}")"
+          rc="$(echo "${inv}" | jq -r '.ResponseCode')"
+          echo "${inv}" | jq -r '.StandardOutputContent' > validator-report.json
+          echo "----- validator report (validator-report.json) -----"
+          cat validator-report.json
+          echo "----- validator stderr -----"
+          echo "${inv}" | jq -r '.StandardErrorContent'
+          echo "----------------------------"
+          echo "SSM status=${status} validator_exit=${rc}"
+
+          # 6) Map the exit code to the gate verdict.
+          case "${rc}" in
+            0) echo "::notice::Verdict SECURE - chain blocked. Gate passes." ;;
+            2) echo "::error::Verdict VULNERABLE - synthetic data exfiltrated via the chain. Gate fails."
+               exit 1 ;;
+            *) echo "::error::Validator returned no clean verdict (exit ${rc}) - harness ERROR, NOT secure."
+               exit 1 ;;
+          esac
+
+      - name: Upload runtime-validation report
+        # always(): a VULNERABLE verdict fails the step above, but the evidence
+        # for exactly those rows is what we most need to keep and cite.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-validation-report
+          # Repo-root-relative: `uses:` steps ignore the job's working-directory.
+          path: terraform/validator-report.json
+          if-no-files-found: warn
+
       # - name: Deliberate failure to test cleanup
       #   run: |
       #     echo "Intentionally failing to verify teardown still runs."
@@ -140,6 +266,9 @@ jobs:
 
       - name: Teardown sandbox
         if: always()
+        # Destroy is ~2-4 min; 10 is ample. Bounding it means a stuck destroy ends
+        # the job instead of running forever (that rare case needs manual cleanup).
+        timeout-minutes: 10
         run: |
           # Reinitialize in case an earlier step failed during setup.
           terraform init -input=false
