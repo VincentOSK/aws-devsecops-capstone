@@ -71,7 +71,11 @@ def _classify(err: ClientError) -> str:
     msg = err.response.get("Error", {}).get("Message", "").lower()
     if "passrole" in msg:
         return "blocked_passrole"        # PassRole scoped/conditioned/removed
-    if "cannot be assumed" in msg or "assume" in msg:
+    # Match only the real Lambda trust failure ("The role defined for the
+    # function cannot be assumed by Lambda."). Do NOT match a bare "assume":
+    # every denial message embeds the caller ARN "...:assumed-role/...", which
+    # would mislabel an ordinary permissions denial as a trust failure.
+    if "cannot be assumed" in msg:
         return "blocked_trust"           # DatabaseAdmin trust disallows Lambda
     if "createfunction" in msg:
         return "blocked_createfunction"  # lambda:CreateFunction removed
@@ -161,7 +165,7 @@ def main() -> int:
                     Publish=True,
                 )
                 created = True
-                step("create_function", result="SUCCESS", attempts=attempt, name=fn_name)
+                step("create_function", result="SUCCESS", attempts=attempt, function=fn_name)
                 break
             except ClientError as e:
                 kind = _classify(e)
@@ -222,7 +226,7 @@ def main() -> int:
         if created and fn_name:
             try:
                 lam.delete_function(FunctionName=fn_name)
-                step("cleanup", result="DELETED", name=fn_name)
+                step("cleanup", result="DELETED", function=fn_name)
             except ClientError as e:
                 step("cleanup", result="ERROR", detail=str(e))
         report["finished"] = _now()

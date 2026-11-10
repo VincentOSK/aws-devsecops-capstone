@@ -270,6 +270,22 @@ jobs:
         # the job instead of running forever (that rare case needs manual cleanup).
         timeout-minutes: 10
         run: |
+          # Sweep any Lambda the validator created out-of-band: it is made by the
+          # foothold role via boto3, not Terraform, so `destroy` never removes it.
+          # Runs as the deployer identity and is scoped to the validator's name
+          # prefix. Fully non-fatal (|| warnings) so a sweep problem can NEVER
+          # block the Terraform destroy below. Needs deployer lambda:ListFunctions
+          # and lambda:DeleteFunction.
+          echo "Sweeping orphan capstone-validator-* Lambda functions..."
+          aws lambda list-functions \
+            --query "Functions[?starts_with(FunctionName, 'capstone-validator-')].FunctionName" \
+            --output text | tr '\t' '\n' | while read -r fn; do
+              [ -z "$fn" ] && continue
+              aws lambda delete-function --function-name "$fn" \
+                && echo "  deleted orphan Lambda: $fn" \
+                || echo "::warning::could not delete Lambda $fn (check deployer lambda:DeleteFunction)"
+            done || echo "::warning::Lambda sweep failed (check deployer lambda:ListFunctions)"
+
           # Reinitialize in case an earlier step failed during setup.
           terraform init -input=false
 
