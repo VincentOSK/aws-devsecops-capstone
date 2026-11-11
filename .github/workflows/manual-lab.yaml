@@ -9,13 +9,18 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "apply = stand the row-01 lab up and HOLD it; destroy = tear it down"
+        description: "apply = stand the selected row's lab up and HOLD it; destroy = tear it down"
         required: true
         type: choice
         options:
           - apply
           - destroy
         default: apply
+      corpus_template:
+        description: "Corpus row to stand up / tear down - a file in terraform/corpus named templateNN (without .tfvars). MUST match between apply and destroy."
+        required: true
+        type: string
+        default: template01
 
 # Only repository read access is needed while using AWS access keys.
 permissions:
@@ -39,6 +44,12 @@ jobs:
     name: "Manual lab: ${{ inputs.action }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+
+    # Which corpus row this lab run targets. Passed via env (never inline ${{ }}
+    # in a run script) so it can't be a shell-injection vector, and used by BOTH
+    # apply and destroy so you tear down exactly the row you stood up.
+    env:
+      CORPUS_TEMPLATE: ${{ inputs.corpus_template || 'template01' }}
 
     defaults:
       run:
@@ -75,11 +86,19 @@ jobs:
       - name: Apply (provision and hold)
         if: inputs.action == 'apply'
         run: |
+          case "$CORPUS_TEMPLATE" in
+            template[0-9][0-9]) ;;
+            *) echo "::error::Invalid corpus template '$CORPUS_TEMPLATE' (expected templateNN)."; exit 1 ;;
+          esac
+          test -f "corpus/${CORPUS_TEMPLATE}.tfvars" \
+            || { echo "::error::corpus/${CORPUS_TEMPLATE}.tfvars not found."; exit 1; }
+          echo "Standing up corpus row: ${CORPUS_TEMPLATE}"
+
           terraform apply \
             -input=false \
             -auto-approve \
             -lock-timeout=120s \
-            -var-file=corpus/template01.tfvars
+            -var-file="corpus/${CORPUS_TEMPLATE}.tfvars"
 
       - name: Print outputs for the manual walkthrough
         if: inputs.action == 'apply'
@@ -96,8 +115,14 @@ jobs:
       - name: Destroy
         if: inputs.action == 'destroy'
         run: |
+          case "$CORPUS_TEMPLATE" in
+            template[0-9][0-9]) ;;
+            *) echo "::error::Invalid corpus template '$CORPUS_TEMPLATE' (expected templateNN)."; exit 1 ;;
+          esac
+          echo "Tearing down corpus row: ${CORPUS_TEMPLATE}"
+
           terraform destroy \
             -input=false \
             -auto-approve \
             -lock-timeout=120s \
-            -var-file=corpus/template01.tfvars
+            -var-file="corpus/${CORPUS_TEMPLATE}.tfvars"
