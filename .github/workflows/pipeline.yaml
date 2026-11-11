@@ -1,9 +1,12 @@
 name: DevSecOps Runtime Validation Pipeline
 
 on:
-  push:
-    branches: ["main"]
   workflow_dispatch:
+    inputs:
+      corpus_template:
+        description: "Corpus row to deploy - a file in terraform/corpus named templateNN (without .tfvars)."
+        type: string
+        default: template01
 
 # Only repository read access is needed while using AWS access keys.
 permissions:
@@ -30,6 +33,13 @@ jobs:
     # headroom AND exceeds the combined step timeouts on the path to teardown, so
     # the job backstop never pre-empts the always() teardown.
     timeout-minutes: 40
+
+    # Which corpus row this run deploys. workflow_dispatch lets you choose it; a
+    # push (no inputs) falls back to the default. Passed via env - never inline
+    # ${{ }} in a run script - so it can't be a shell-injection vector, and used
+    # by BOTH plan and teardown so destroy targets the same row that was applied.
+    env:
+      CORPUS_TEMPLATE: ${{ inputs.corpus_template || 'template01' }}
 
     defaults:
       run:
@@ -64,10 +74,20 @@ jobs:
 
       - name: Plan sandbox deployment
         run: |
+          # Validate the selected row: friendly failure on a typo, and
+          # defence-in-depth since the value flows into a file path.
+          case "$CORPUS_TEMPLATE" in
+            template[0-9][0-9]) ;;
+            *) echo "::error::Invalid corpus template '$CORPUS_TEMPLATE' (expected templateNN)."; exit 1 ;;
+          esac
+          test -f "corpus/${CORPUS_TEMPLATE}.tfvars" \
+            || { echo "::error::corpus/${CORPUS_TEMPLATE}.tfvars not found."; exit 1; }
+          echo "Deploying corpus row: ${CORPUS_TEMPLATE}"
+
           terraform plan \
             -input=false \
             -lock-timeout=120s \
-            -var-file=corpus/template01.tfvars \
+            -var-file="corpus/${CORPUS_TEMPLATE}.tfvars" \
             -out=tfplan
 
       # --- Stage 2: static analysis (baseline for comparison, NOT a gate) ------
@@ -293,4 +313,4 @@ jobs:
             -input=false \
             -auto-approve \
             -lock-timeout=120s \
-            -var-file=corpus/template01.tfvars
+            -var-file="corpus/${CORPUS_TEMPLATE}.tfvars"
