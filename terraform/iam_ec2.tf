@@ -127,6 +127,22 @@ data "aws_iam_policy_document" "ec2_boundary" {
       resources = ["*"]
     }
   }
+
+  # Harness/observability plumbing (applies to EVERY boundary mode). The SSM agent
+  # authenticates with THIS foothold role, so a boundary that omits SSM caps the
+  # agent out (effective perms = policies INTERSECT boundary), the node never comes
+  # Online, and the validator cannot be delivered (execution model A) - breaking
+  # observation of every boundary row, not the exploit. This grants no escalation:
+  # the cap still omits iam:PassRole and lambda:*, so the chain stays blocked and a
+  # secure row stays secure. Effective SSM perms are the intersection with the
+  # attached AmazonSSMManagedInstanceCore policy, so naming the prefixes in the cap
+  # does not widen what the role can actually call.
+  statement {
+    sid       = "HarnessSsmPlumbing"
+    effect    = "Allow"
+    actions   = ["ssmmessages:*", "ec2messages:*", "ssm:*"]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_policy" "ec2_boundary" {
