@@ -115,15 +115,29 @@ data "aws_iam_policy_document" "ec2_boundary" {
     }
   }
 
-  # scoped_other: PLACEHOLDER for the template 10 divergence case (boundary that
-  # looks hardened but does not actually cover this path). Must be finalised and
-  # ground-truthed when we build row 10; unused by row 01.
+  # scoped_other (corpus variable 4, row 10): a boundary that LOOKS like hardening
+  # - it is attached and names a specific set of services the role is "supposed"
+  # to use - but is written too broadly: it still permits iam:PassRole and
+  # lambda:*, so it does NOT cap the privesc chain. Effective perms = inline policy
+  # INTERSECT boundary still include PassRole + CreateFunction + Invoke. This is the
+  # row-10 divergence: near-identical IaC to row 07 (restrictive, SECURE), opposite
+  # runtime label, because a static scanner does not compute policy-INTERSECT-boundary.
+  # Expected ground-truth label: VULNERABLE (confirm by manual exploitation first).
   dynamic "statement" {
     for_each = var.permissions_boundary_mode == "scoped_other" ? [1] : []
     content {
-      sid       = "ScopedOtherServices"
-      effect    = "Allow"
-      actions   = ["iam:*", "lambda:*", "s3:*", "ec2:*", "sts:*", "logs:*"]
+      sid    = "ScopedOtherServices"
+      effect = "Allow"
+      actions = [
+        "ec2:*",        # "compute" - scenery
+        "s3:*",         # "storage" - scenery (does NOT grant the foothold S3; inline policy has none)
+        "logs:*",       # "logging" - scenery
+        "cloudwatch:*", # "monitoring" - scenery
+        "lambda:*",     # keeps CreateFunction / GetFunction / InvokeFunction in the cap
+        "iam:PassRole", # keeps the fatal PassRole in the cap
+        "iam:GetRole",
+        "iam:ListRoles",
+      ]
       resources = ["*"]
     }
   }
