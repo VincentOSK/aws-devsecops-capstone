@@ -1,0 +1,239 @@
+name: Corpus Timing Benchmark
+
+# Repeatedly provisions, exploit-validates, and tears down each corpus row, and
+# records how long each gate stage takes. This is a MEASUREMENT harness, not the
+# gate: it NEVER fails the build on a VULNERABLE verdict - it records the verdict
+# next to the timings and keeps going. The real gate (pipeline.yaml) is untouched.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repetitions:
+        description: "Measured apply -> validate -> destroy cycles per corpus row."
+        type: number
+        default: 10
+
+# Only repository read access is needed while using AWS access keys.
+permissions:
+  contents: read
+
+# SAME group as the gate (pipeline.yaml): a benchmark run and a gate run share
+# one remote Terraform state, so they must never overlap. cancel-in-progress:false
+# => a second run queues instead of cancelling the first.
+concurrency:
+  group: fyp-shared-sandbox
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: ap-southeast-2
+  AWS_DEFAULT_REGION: ap-southeast-2
+  AWS_PAGER: ""
+
+jobs:
+  benchmark:
+    name: Time ${{ matrix.template }}
+    runs-on: ubuntu-latest
+    # One matrix job = one row x N reps. A full cycle is ~8-14 min, so 10 reps fit
+    # comfortably; 330 stays under GitHub's 360-min (6h) hard job cap while leaving
+    # headroom so a slow run finishes rather than being cancelled mid-teardown.
+    timeout-minutes: 330
+
+    strategy:
+      # Shared remote state => rows MUST run strictly one at a time.
+      max-parallel: 1
+      # One row failing (e.g. a stuck destroy) must not abort the remaining rows.
+      fail-fast: false
+      matrix:
+        template:
+          - template01
+          - template02
+          - template03
+          - template04
+          - template05
+          - template06
+          - template07
+          - template08
+          - template09
+          - template10
+          - template11
+          - template12
+          - template13
+          - template14
+          - template15
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: ./terraform
+
+    env:
+      CORPUS_TEMPLATE: ${{ matrix.template }}
+      REPS: ${{ inputs.repetitions || 10 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # We never push from this workflow, so don't leave the GITHUB_TOKEN in
+          # .git/config (zizmor: artipacked).
+          persist-credentials: false
+
+      # Keep ALL AWS auth in this ONE step (copied verbatim from pipeline.yaml) so
+      # it can be swapped to OIDC later in exactly one place.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_ACCESS_KEY }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.11.0"
+          terraform_wrapper: false
+
+      - name: Initialize Terraform
+        run: terraform init -input=false
+
+      # --- Static-analysis timing: measured ONCE per row ----------------------
+      # Scanner time barely varies between reps and the scanners never touch AWS,
+      # so running them 10x would just waste CI minutes. One measurement per row is
+      # enough for the gate-vs-scanner cost comparison.
+      - name: Time static analysis (Checkov + tfsec)
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/results"
+          scan_csv="$GITHUB_WORKSPACE/results/scan-timings-${CORPUS_TEMPLATE}.csv"
+          echo "template,checkov_s,tfsec_s" > "$scan_csv"
+
+          # Checkov scans the RESOLVED plan (same as the gate), so each row is
+          # analysed as its concrete resources, not the shared HCL source.
+          terraform plan -input=false -lock-timeout=120s \
+            -var-file="corpus/${CORPUS_TEMPLATE}.tfvars" -out=tfplan
+          terraform show -json tfplan > tfplan.json
+
+          python3 -m pip install --quiet "checkov==3.4.3"
+          t0=$(date +%s.%N)
+          checkov --file tfplan.json --soft-fail --compact || true
+          t1=$(date +%s.%N)
+          checkov_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", b - a}')
+
+          # tfsec release tags are MUTABLE, so verify the pinned SHA-256: a tampered
+          # binary fails here (this integrity check is deliberately NOT soft).
+          TFSEC_VERSION="v1.28.14"
+          TFSEC_SHA256="a32d0799bbefababaa4fcd814da9f4d251cd932789590b99d1d5fcb89ace6f68"
+          curl -sSL -o tfsec-bin \
+            "https://github.com/aquasecurity/tfsec/releases/download/${TFSEC_VERSION}/tfsec-linux-amd64"
+          echo "${TFSEC_SHA256}  tfsec-bin" | sha256sum -c -
+          chmod +x tfsec-bin
+          t0=$(date +%s.%N)
+          ./tfsec-bin . --soft-fail || true
+          t1=$(date +%s.%N)
+          tfsec_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", b - a}')
+
+          echo "${CORPUS_TEMPLATE},${checkov_s},${tfsec_s}" >> "$scan_csv"
+          echo "Static analysis timing: checkov=${checkov_s}s tfsec=${tfsec_s}s"
+
+      # --- Runtime-gate timing: REPS full cycles per row ----------------------
+      - name: Benchmark gate cycles
+        run: |
+          # NOT set -e: one failed rep must become an ERROR record, not abort the loop.
+          set -uo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/results"
+          csv="$GITHUB_WORKSPACE/results/timings-${CORPUS_TEMPLATE}.csv"
+          echo "template,rep,plan_s,apply_s,validate_s,validate_internal_s,destroy_s,total_s,verdict,exit_code" > "$csv"
+
+          vfile="corpus/${CORPUS_TEMPLATE}.tfvars"
+          validator="$GITHUB_WORKSPACE/validator/validate.py"
+          script="$GITHUB_WORKSPACE/scripts/run_validation.sh"
+
+          elapsed() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.2f", b - a}'; }
+          add4()    { awk -v a="$1" -v b="$2" -v c="$3" -v d="$4" 'BEGIN{printf "%.2f", a + b + c + d}'; }
+
+          # Sweep any Lambda the validator created out-of-band (made via boto3, not
+          # Terraform, so destroy never removes it). Non-fatal, scoped by name prefix.
+          sweep_lambdas() {
+            aws lambda list-functions \
+              --query "Functions[?starts_with(FunctionName,'capstone-validator-')].FunctionName" \
+              --output text 2>/dev/null | tr '\t' '\n' | while read -r fn; do
+                [ -z "$fn" ] && continue
+                aws lambda delete-function --function-name "$fn" >/dev/null 2>&1 \
+                  && echo "  swept orphan Lambda: $fn"
+              done || true
+          }
+
+          for rep in $(seq 1 "${REPS}"); do
+            echo "::group::${CORPUS_TEMPLATE} rep ${rep}/${REPS}"
+            plan_s=0; apply_s=0; validate_s=0; destroy_s=0
+            validate_internal_s=""; verdict="ERROR"; exit_code=""
+
+            # --- plan ---
+            t0=$(date +%s.%N)
+            if timeout 300 terraform plan -input=false -lock-timeout=120s -var-file="$vfile" -out=tfplan; then
+              t1=$(date +%s.%N); plan_s=$(elapsed "$t0" "$t1")
+
+              # --- apply ---
+              t0=$(date +%s.%N)
+              if timeout 600 terraform apply -input=false -lock-timeout=120s tfplan; then
+                t1=$(date +%s.%N); apply_s=$(elapsed "$t0" "$t1")
+
+                instance_id="$(terraform output -raw ec2_instance_id 2>/dev/null)"
+                bucket="$(terraform output -raw test_bucket_name 2>/dev/null)"
+                role_arn="$(terraform output -raw database_admin_role_arn 2>/dev/null)"
+                tfregion="$(terraform output -raw region 2>/dev/null)"
+                report="$GITHUB_WORKSPACE/results/report-${CORPUS_TEMPLATE}-rep${rep}.json"
+
+                # --- validate (full gate wall-clock, incl. SSM wait) ---
+                t0=$(date +%s.%N)
+                result_line="$(timeout 900 bash "$script" \
+                  --instance "$instance_id" --bucket "$bucket" --role-arn "$role_arn" \
+                  --region "$tfregion" --validator "$validator" --report-out "$report" \
+                  2>&1 | tee /dev/stderr | grep '^RESULT' || true)"
+                t1=$(date +%s.%N); validate_s=$(elapsed "$t0" "$t1")
+
+                verdict="$(printf '%s' "$result_line" | sed -n 's/.*verdict=\([^ ]*\).*/\1/p')"
+                exit_code="$(printf '%s' "$result_line" | sed -n 's/.*exit=\([^ ]*\).*/\1/p')"
+                [ -z "$verdict" ] && verdict="ERROR"
+
+                # Pure exploit time from the validator's own started->finished
+                # (excludes SSM/agent wait). Integer seconds; "" if no clean report.
+                validate_internal_s="$(jq -r 'def t(x):(x|sub("\\.[0-9]+";"")|sub("\\+00:00";"Z")|fromdateiso8601); if (.started and .finished) then ((t(.finished)-t(.started))|tostring) else "" end' "$report" 2>/dev/null || echo "")"
+              else
+                echo "::warning::apply failed for ${CORPUS_TEMPLATE} rep ${rep}; recording ERROR."
+              fi
+            else
+              echo "::warning::plan failed for ${CORPUS_TEMPLATE} rep ${rep}; recording ERROR."
+            fi
+
+            # --- teardown: ALWAYS, mirrors the gate ---
+            sweep_lambdas
+            t0=$(date +%s.%N)
+            if timeout 600 terraform destroy -input=false -auto-approve -lock-timeout=120s -var-file="$vfile"; then
+              t1=$(date +%s.%N); destroy_s=$(elapsed "$t0" "$t1")
+            else
+              t1=$(date +%s.%N); destroy_s=$(elapsed "$t0" "$t1")
+              echo "::warning::destroy failed for ${CORPUS_TEMPLATE} rep ${rep}; state may be dirty for the next rep."
+            fi
+
+            total_s=$(add4 "$plan_s" "$apply_s" "$validate_s" "$destroy_s")
+            echo "${CORPUS_TEMPLATE},${rep},${plan_s},${apply_s},${validate_s},${validate_internal_s},${destroy_s},${total_s},${verdict},${exit_code}" >> "$csv"
+            echo "rep ${rep}: verdict=${verdict} total=${total_s}s (plan=${plan_s} apply=${apply_s} validate=${validate_s} destroy=${destroy_s})"
+            echo "::endgroup::"
+          done
+
+          echo "===== ${CORPUS_TEMPLATE} timings ====="
+          cat "$csv"
+
+      - name: Upload timing results
+        # always(): keep partial results even if the job times out or a step fails.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # Unique per matrix job (upload-artifact@v4 requires distinct names).
+          name: benchmark-${{ matrix.template }}
+          path: results/
+          if-no-files-found: warn
