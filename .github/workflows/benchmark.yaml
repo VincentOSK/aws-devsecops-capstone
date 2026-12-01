@@ -199,9 +199,18 @@ jobs:
                 exit_code="$(printf '%s' "$result_line" | sed -n 's/.*exit=\([^ ]*\).*/\1/p')"
                 [ -z "$verdict" ] && verdict="ERROR"
 
-                # Pure exploit time from the validator's own started->finished
-                # (excludes SSM/agent wait). Integer seconds; "" if no clean report.
-                validate_internal_s="$(jq -r 'def t(x):(x|sub("\\.[0-9]+";"")|sub("\\+00:00";"Z")|fromdateiso8601); if (.started and .finished) then ((t(.finished)-t(.started))|tostring) else "" end' "$report" 2>/dev/null || echo "")"
+                # Pure exploit time from the validator's own started->finished,
+                # to 2-decimal precision. GNU date parses the ISO-8601 timestamp
+                # (microseconds + +00:00 offset) that jq's fromdateiso8601 cannot.
+                # validate_internal_s was initialised to "" above, so an ERROR rep
+                # with no clean report simply stays blank.
+                v_start="$(jq -r '.started // empty' "$report" 2>/dev/null || true)"
+                v_finish="$(jq -r '.finished // empty' "$report" 2>/dev/null || true)"
+                if [ -n "$v_start" ] && [ -n "$v_finish" ]; then
+                  s0="$(date -d "$v_start" +%s.%N)"
+                  s1="$(date -d "$v_finish" +%s.%N)"
+                  validate_internal_s="$(awk -v a="$s0" -v b="$s1" 'BEGIN{printf "%.2f", b - a}')"
+                fi
               else
                 echo "::warning::apply failed for ${CORPUS_TEMPLATE} rep ${rep}; recording ERROR."
               fi
