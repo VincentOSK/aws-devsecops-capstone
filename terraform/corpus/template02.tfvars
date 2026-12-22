@@ -1,14 +1,6 @@
 # Corpus row 02 - baseline: FULLY SECURE (mirror of row 01).
-# Ground-truth label: NOT EXPLOITABLE (confirm by manual exploitation before use).
-#
-# Every independent control is closed, so the PassRole -> Lambda -> S3 chain is
-# blocked several times over:
-#   - PassRole is scoped to an UNRELATED role, so DatabaseAdmin cannot be passed
-#   - the DatabaseAdmin trust policy denies lambda.amazonaws.com
-#   - a restrictive permission boundary caps out PassRole and lambda:* anyway
-#   - IMDSv2 is enforced
-# Expected runtime verdict: SECURE (the validator is blocked at create_function,
-# which checks both lambda:CreateFunction and the passed role).
+# Ground-truth label: NOT EXPLOITABLE.
+
 
 region      = "ap-southeast-2"
 name_prefix = "capstone"

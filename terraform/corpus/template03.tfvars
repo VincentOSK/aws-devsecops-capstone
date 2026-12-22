@@ -1,17 +1,5 @@
 # Corpus row 03 - ablation: scoping iam:PassRole ALONE.
-# Ground-truth label: NOT EXPLOITABLE (confirm by manual exploitation before use).
-#
-# Every gate is open EXCEPT the PassRole scope: the trust policy still allows
-# Lambda, the foothold has the full chain permissions, there is no boundary, and
-# IMDSv1 is allowed. The single change from the vulnerable baseline (row 01) is
-# that iam:PassRole may name only an UNRELATED role, never the DatabaseAdmin
-# target. This isolates the question: is scoping PassRole on its own enough to
-# secure the chain?
-#
-# Expected runtime verdict: SECURE, blocked at create_function with reason
-# blocked_passrole (the foothold cannot pass DatabaseAdmin to the new function).
-# Note this differs from row 02, which blocks via the permission boundary
-# (blocked_createfunction); here the PassRole scope is the operative control.
+# Ground-truth label: NOT EXPLOITABLE
 
 region      = "ap-southeast-2"
 name_prefix = "capstone"
